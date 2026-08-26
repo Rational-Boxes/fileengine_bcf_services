@@ -47,14 +47,47 @@ def _check_version(version: str) -> None:
 async def bcf_xml_export(version: str, request: Request,
                          ident: Identity = Depends(current_identity)) -> Response:
     _check_version(version)
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
     topics = body.get("topics") or []
+    if not isinstance(topics, list):
+        raise HTTPException(status_code=400, detail="'topics' must be a list")
+
+    # GUIDs are what the archive is LAID OUT BY — a topic becomes the folder
+    # {guid}/ and a viewpoint the file {guid}.bcfv — so a missing one is not a
+    # blank field, it is an un-buildable archive. The serializer indexes them
+    # directly and raised KeyError, which surfaced as a bare 500 on a request the
+    # client got wrong. Say which topic and which field, the way the import side
+    # already answers 400 for an archive it cannot read.
+    for i, t in enumerate(topics):
+        if not isinstance(t, dict):
+            raise HTTPException(status_code=400, detail=f"topics[{i}] must be an object")
+        if not t.get("guid"):
+            raise HTTPException(status_code=400, detail=f"topics[{i}] is missing 'guid'")
+        for j, v in enumerate(t.get("viewpoints") or []):
+            if not isinstance(v, dict) or not v.get("guid"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"topics[{i}].viewpoints[{j}] is missing 'guid'")
+
     # Snapshots arrive base64-encoded in JSON; decode to bytes for the archive.
     for t in topics:
         for v in t.get("viewpoints") or []:
             b64 = v.pop("snapshot_b64", None)
-            v["snapshot"] = base64.b64decode(b64) if b64 else None
-    archive = export_bcfzip(topics, version=version)
+            try:
+                v["snapshot"] = base64.b64decode(b64) if b64 else None
+            except Exception:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"viewpoint {v.get('guid')}: 'snapshot_b64' is not valid base64")
+    try:
+        archive = export_bcfzip(topics, version=version)
+    except KeyError as e:
+        raise HTTPException(status_code=400, detail=f"Missing required field: {e.args[0]}")
     return Response(
         content=archive,
         media_type="application/octet-stream",

@@ -192,3 +192,65 @@ def test_export_unsupported_version_404():
 def test_import_bad_archive_400():
     c = _client()
     assert c.post("/bcf/2.1/bcf-xml/import", headers=AUTH, content=b"garbage").status_code == 400
+
+
+# --- export input validation -------------------------------------------------
+#
+# The endpoint takes arbitrary JSON from the client, and GUIDs are what the
+# archive is laid out by (a topic becomes the folder {guid}/, a viewpoint the
+# file {guid}.bcfv), so a missing one used to escape as a KeyError and a bare
+# 500. These pin the 400s.
+from fastapi.testclient import TestClient as _TestClient
+
+from bcf_service.app import build_app as _build_app
+from bcf_service.auth import Identity as _Identity
+from bcf_service.config import Config as _Config
+
+_AUTH = {"Authorization": "Bearer test"}
+
+
+def _xml_client() -> _TestClient:
+    return _TestClient(_build_app(
+        _Config(), verify_bearer=lambda t: _Identity(user="alice", roles=["users"])))
+
+
+def _export(payload):
+    return _xml_client().post("/bcf/2.1/bcf-xml/export", json=payload, headers=_AUTH)
+
+
+def test_export_rejects_a_topic_without_a_guid():
+    r = _export({"topics": [{"title": "no guid"}]})
+    assert r.status_code == 400
+    assert "guid" in r.json()["detail"]
+    assert "topics[0]" in r.json()["detail"]
+
+
+def test_export_rejects_a_viewpoint_without_a_guid():
+    r = _export({"topics": [{"guid": "t-1", "viewpoints": [{"viewpoint": {}}]}]})
+    assert r.status_code == 400
+    assert "viewpoints[0]" in r.json()["detail"]
+
+
+def test_export_rejects_non_list_topics():
+    assert _export({"topics": {"guid": "t-1"}}).status_code == 400
+
+
+def test_export_rejects_undecodable_snapshot():
+    r = _export({"topics": [{"guid": "t-1", "viewpoints": [
+        {"guid": "v-1", "snapshot_b64": "!!!not base64!!!"}]}]})
+    assert r.status_code == 400
+    assert "base64" in r.json()["detail"]
+
+
+def test_export_still_builds_a_valid_archive():
+    """The guard must not have cost the happy path."""
+    guid = "11111111-1111-4111-8111-111111111111"
+    r = _export({"topics": [{"guid": guid, "title": "Clash at grid B4",
+                             "status": "Open"}]})
+    assert r.status_code == 200
+    assert r.content[:4] == b"PK\x03\x04"
+    import io as _io
+    import zipfile as _zip
+    names = _zip.ZipFile(_io.BytesIO(r.content)).namelist()
+    assert "bcf.version" in names
+    assert f"{guid}/markup.bcf" in names
