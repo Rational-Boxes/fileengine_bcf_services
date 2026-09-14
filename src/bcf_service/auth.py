@@ -38,6 +38,8 @@ from typing import List, Optional
 
 from fastapi import HTTPException, Request
 
+from .tenant_access import scope_claims_to_tenant
+
 
 @dataclass
 class Identity:
@@ -88,14 +90,34 @@ def verify_hs256(token: str, secret: str, *, leeway: int = 0) -> Optional[dict]:
 
 
 def identity_from_claims(claims: dict, *, default_tenant: str = "default") -> Identity:
-    roles = claims.get("roles") or []
-    if isinstance(roles, str):
-        roles = [roles]
-    return Identity(
-        user=claims.get("sub") or claims.get("user") or "",
-        tenant=claims.get("tenant") or default_tenant,
-        roles=list(roles),
-    )
+    """The caller a verified token stands for, scoped to the token's own tenant.
+
+    The tenant comes from the claim and never from a header, so this door was
+    not tenant-switchable — but the roles were wrong in a way that mattered.
+    The bridge mints ``roles`` as a ``{tenant: [roles]}`` MAP, and ``list()``
+    over a map yields its KEYS: the caller arrived holding the names of the
+    tenants they belong to as though those were role names.
+
+    For a bridge session, take the roles held in the token's own tenant and
+    refuse a token that does not attest membership of it (an empty ``user`` is
+    what :func:`current_identity` turns into a 401). Tokens whose ``roles`` are
+    a plain list or string are not bridge sessions (OAuth); they are left
+    exactly as they were.
+    """
+    active = claims.get("tenant") or default_tenant
+    raw = claims.get("roles")
+
+    if isinstance(raw, dict):
+        got = scope_claims_to_tenant(claims, active)
+        if got is None:
+            return Identity(user="", tenant=active, roles=[])
+        user, roles = got
+    else:
+        user = claims.get("sub") or claims.get("user") or ""
+        roles = [raw] if isinstance(raw, str) else list(raw or [])
+
+    return Identity(user=user or claims.get("user") or "",
+                    tenant=active, roles=list(roles))
 
 
 def make_secret_verifier(secret: str, *, default_tenant: str = "default"):
