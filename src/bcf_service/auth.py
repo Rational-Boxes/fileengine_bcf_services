@@ -38,6 +38,7 @@ from typing import List, Optional
 
 from fastapi import HTTPException, Request
 
+from . import token_revocation
 from .tenant_access import scope_claims_to_tenant, strip_reserved_roles
 
 
@@ -130,7 +131,19 @@ def make_secret_verifier(secret: str, *, default_tenant: str = "default"):
     """A verify_bearer(token) -> Identity|None backed by the shared HS256 secret."""
     def verify(token: str) -> Optional[Identity]:
         claims = verify_hs256(token, secret)
-        return identity_from_claims(claims, default_tenant=default_tenant) if claims else None
+        if not claims:
+            return None
+        # A stateless JWT cannot say it was revoked; the shared Redis can. Honour
+        # the bridge's signed-out denylist (jti), and the S5 per-user revocation
+        # epoch written when the user is suspended in the tenant this token acts
+        # in. Unknown (Redis unreachable) fails closed, like every other door.
+        if not token_revocation.permits(str(claims.get("jti") or "")):
+            return None
+        ident = identity_from_claims(claims, default_tenant=default_tenant)
+        if not token_revocation.permits_user(
+                ident.tenant, str(claims.get("sub") or ident.user or ""), claims.get("iat")):
+            return None
+        return ident
     return verify
 
 
