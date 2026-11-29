@@ -64,3 +64,34 @@ def test_the_user_claim_still_stands_in_for_sub():
 
 def test_a_token_with_no_subject_is_refused():
     assert identity_from_claims({"tenant": "alpha", "roles": {"alpha": []}}).user == ""
+
+
+# --- reserved names and admin-ness (S1 / S12) --------------------------------
+
+def test_a_bridge_sessions_administrators_is_an_admin():
+    """The bridge mints the GROUP name; it maps to tenant_admin, never
+    system_admin, so admin-ness must not depend on either being in the token."""
+    claims = {"sub": "alice", "tenant": "alpha", "roles": {"alpha": ["administrators"]}}
+    assert identity_from_claims(claims).is_admin
+
+
+def test_reserved_names_in_a_bridge_session_confer_nothing():
+    claims = {"sub": "alice", "tenant": "alpha",
+              "roles": {"alpha": ["users", "system_admin", "tenant_admin"]}}
+    ident = identity_from_claims(claims)
+    assert ident.roles == ["users"] and not ident.is_admin
+
+
+def test_reserved_names_in_an_oauth_list_confer_nothing():
+    """OAuth tokens carry a plain list; a tenant-made `system_admin` group (or
+    one minted before the S12 fix) must not reach this door either."""
+    ident = identity_from_claims({"sub": "alice", "tenant": "alpha",
+                                  "roles": ["viewer", "system_admin", "System_Owner"]})
+    assert ident.roles == ["viewer"] and not ident.is_admin
+    assert identity_from_claims({"sub": "a", "roles": "system_admin"}).roles == []
+
+
+def test_an_oauth_administrator_is_still_an_admin():
+    ident = identity_from_claims({"sub": "alice", "tenant": "alpha",
+                                  "roles": ["administrators", "tenant_admin"]})
+    assert ident.is_admin and "tenant_admin" not in ident.roles

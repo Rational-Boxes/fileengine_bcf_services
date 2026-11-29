@@ -38,7 +38,7 @@ from typing import List, Optional
 
 from fastapi import HTTPException, Request
 
-from .tenant_access import scope_claims_to_tenant
+from .tenant_access import scope_claims_to_tenant, strip_reserved_roles
 
 
 @dataclass
@@ -49,7 +49,11 @@ class Identity:
 
     @property
     def is_admin(self) -> bool:
-        return "system_admin" in self.roles or "tenant_admin" in self.roles
+        """A tenant administrator. Tokens carry the GROUP name
+        (``administrators``); reserved names such as ``system_admin`` and a
+        literal ``tenant_admin`` are stripped from every user credential (S1 /
+        S12), so they are not what makes an admin here."""
+        return "administrators" in self.roles or "tenant_admin" in self.roles
 
 
 def _b64url(seg: str) -> bytes:
@@ -102,7 +106,9 @@ def identity_from_claims(claims: dict, *, default_tenant: str = "default") -> Id
     refuse a token that does not attest membership of it (an empty ``user`` is
     what :func:`current_identity` turns into a 401). Tokens whose ``roles`` are
     a plain list or string are not bridge sessions (OAuth); they are left
-    exactly as they were.
+    exactly as they were, except that reserved role names (``system_*``,
+    ``tenant_admin`` ...) are stripped from them too: no user credential may
+    confer those here (S1 / S12).
     """
     active = claims.get("tenant") or default_tenant
     raw = claims.get("roles")
@@ -114,7 +120,7 @@ def identity_from_claims(claims: dict, *, default_tenant: str = "default") -> Id
         user, roles = got
     else:
         user = claims.get("sub") or claims.get("user") or ""
-        roles = [raw] if isinstance(raw, str) else list(raw or [])
+        roles = strip_reserved_roles([raw] if isinstance(raw, str) else list(raw or []))
 
     return Identity(user=user or claims.get("user") or "",
                     tenant=active, roles=list(roles))
