@@ -210,4 +210,25 @@ def current_identity(request: Request) -> Identity:
 
     if ident is None or not ident.user:
         raise HTTPException(status_code=401, detail="authentication required")
+    _require_plan(request, ident)
     return ident
+
+
+def _require_plan(request: Request, ident: Identity) -> None:
+    """The whole BCF door is an AEC (Project plan) feature — the issue hub, its
+    REST API and BCF-XML import/export alike. Checked AFTER authentication, so an
+    anonymous caller learns nothing about a tenant's plan. A no-op unless the
+    deployment enforces plan gating (see plan_features)."""
+    from .plan_features import AEC, GateUnavailable
+
+    gate = getattr(request.app.state, "feature_gate", None)
+    if gate is None:
+        return
+    try:
+        allowed = gate.allows(ident.tenant, AEC)
+    except GateUnavailable as e:
+        raise HTTPException(status_code=503,
+                            detail="the workspace's plan could not be checked; "
+                                   "try again shortly") from e
+    if not allowed:
+        raise HTTPException(status_code=403, detail=gate.refusal(AEC))

@@ -37,6 +37,8 @@ from .bcf_data_api import router as bcf_data_router
 from .bcf_xml_api import router as bcf_xml_router
 from .config import Config
 from .monitoring import MONITORING_PATHS, router as monitoring_router
+from .plan_features import FeatureGate, dsn_from_parts
+from .plan_features import from_env as feature_gate_from_env
 from .stores import BcfStore
 
 log = logging.getLogger("bcf_service.app")
@@ -48,6 +50,7 @@ def build_app(
     store: Optional[BcfStore] = None,
     verify_bearer: Optional[Callable] = None,
     verify_basic: Optional[Callable] = None,
+    feature_gate: Optional[FeatureGate] = None,
 ) -> FastAPI:
     config = config or Config()
     app = FastAPI(title="bcf_service", version=__version__)
@@ -69,6 +72,12 @@ def build_app(
             scope=config.service_cred_scope, default_tenant=config.tenant)
     else:
         app.state.verify_basic = None
+
+    # The AEC (Project plan) fence: off unless FILEENGINE_FEATURE_GATING is on, and
+    # then every authenticated route refuses a tenant without `aec` (auth.py).
+    app.state.feature_gate = feature_gate or feature_gate_from_env(dsn_from_parts(
+        config.pg_host, config.pg_port, config.pg_database, config.pg_user,
+        config.pg_password))
 
     # Route-scoped IP allowlist for the unauthenticated monitoring endpoints. They
     # already bind loopback; when FILEENGINE_MONITORING_ALLOW_IPS is set
