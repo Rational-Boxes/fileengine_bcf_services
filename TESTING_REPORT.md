@@ -120,7 +120,7 @@ All targets passed at the default seed and at seeds 7, 11 and 12345 with 1000 it
 ## Remaining gaps and recommendations
 
 - **The store is tenant-blind and in-memory.** `build_app` uses the in-memory `BcfStore` whenever none is injected, and nothing in it is keyed by tenant (`Identity.tenant` is read only by the plan gate). Production therefore has no persistence and no tenant isolation. Nothing in `src` calls `upsert_project`, so in practice there are no projects and the data API is inert. This is not pinned as a bug because it is the documented Phase F scaffold. It should be fixed before Phase F ships.
-- **`schema_name` maps distinct tenants to one schema.** For example, `a-b`, `a.b` and `a b` all become `tenant_a_b`, and long names get truncated by PostgreSQL at 63 bytes. It is used only by the DDL scaffold today, and console tenant ids are restricted, but Phase F should reject rather than rewrite.
+- **RESOLVED (decision 1, see below).** ~~`schema_name` maps distinct tenants to one schema.~~ For example, `a-b`, `a.b` and `a b` all become `tenant_a_b`, and long names get truncated by PostgreSQL at 63 bytes. It is used only by the DDL scaffold today, and console tenant ids are restricted, but Phase F should reject rather than rewrite.
 - **Import has no size bound.** `import_bcfzip` reads the whole body and every member into memory (zip bomb). This matches the platform's open streaming item.
 - The live plan test is the only live coverage. Run it with a DSN once the infra is up.
 
@@ -177,7 +177,46 @@ None.
 
 ### Still open
 
-The items in "Remaining gaps and recommendations" above are unchanged:
+The items in "Remaining gaps and recommendations" above, except `schema_name`:
 - the in-memory, tenant-blind store (Phase F);
-- the `schema_name` collisions;
 - import has no size bound.
+- PostgreSQL truncates identifiers at 63 bytes, so two tenant names over 56
+  characters that share a prefix would still share a schema. The rule (decision 1)
+  sets no length cap; the console's own ids are at most 31 characters.
+
+## Resolved: decision 1, the tenant name rule (2026-12-30)
+
+A tenant name taken from a request is a tenant only if it fully matches
+`[a-z0-9_]+` after lower-casing (the console's `TENANT_ID` rule, as webdav_bridge's
+`extractTenantFromHostname` applies it). The check is
+`tenant_access.valid_tenant_name`, added to the shared `tenant_access.py` and
+byte-identical across the Python doors. It is ASCII-only, because `str.lower` folds
+KELVIN SIGN onto `k`, and it uses `fullmatch`.
+
+| where | change |
+|---|---|
+| `auth.py` `current_identity` (Basic path) | An `X-Tenant` that is not a tenant name is a **400** (`invalid X-Tenant`) and never reaches the verifier. A case variant is lower-cased. Only HTTP whitespace (space and tab) is trimmed. |
+| `auth.py` `identity_from_claims` | A token whose `tenant` is not a tenant name is refused (empty user, so 401), as a non-string tenant already was. A case variant is lower-cased. |
+| `auth.py` `make_service_cred_verifier` | A verifier answer naming an unusable tenant is refused rather than passed on. |
+| `store.py` `schema_name` | Refuses (`ValueError`) instead of sanitising. Empty or None is still `tenant_default`. This closes the `a-b`/`a.b`/`a b` -> `tenant_a_b` collision. Its only caller is the Phase F DDL scaffold. |
+
+Tests: `src/tests/test_tenant_name_rule.py` (38). `test_schema.py` has the refusals,
+and the old sanitising case was removed. New fuzz targets
+`test_fuzz_valid_tenant_name_matches_the_oracle` and
+`test_fuzz_claims_tenant_is_a_tenant_name_or_refused` check against an independent
+oracle. The schema fuzz target now asserts exact names or a refusal, and the
+claims fuzz target expects `é` to be refused. New mutants M33–M38; M18's text
+follows the renamed variable.
+
+Results: **295 passed, 0 skipped** with `BCF_TEST_CORE_PG_DSN` set to the dev
+Postgres :5434 (the live plan test passed and left 0 `zztest-bcfplan-%` rows).
+Without it: 294 passed, 1 skipped. Fuzz at FUZZ_ITERATIONS=1000, seeds 7 and 8:
+18/18 pass. Mutation: **38/38 killed**.
+
+### Deploy notes (decision 1)
+
+- A Basic (gateway key) request whose `X-Tenant` is not `[a-z0-9_]+` after
+  lower-casing now gets 400. It used to be forwarded to ldap_manager as given.
+- A bearer token whose `tenant` claim is not a tenant name is refused (401). The
+  bridge mints real tenant ids, so valid sessions are unaffected.
+- No env key changed.
