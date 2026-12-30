@@ -477,6 +477,9 @@ def test_fuzz_identity_from_claims_never_confers_a_reserved_role():
         ident = identity_from_claims(claims, default_tenant="default")
         assert not any(is_reserved_role_name(x) for x in ident.roles), msg
         active = tenant or "default"
+        if active == "é":            # not a tenant name (decision 1): refused outright
+            assert ident.user == "" and ident.roles == [], msg
+            continue
         assert ident.tenant == active, msg
         if isinstance(roles, dict):
             if active not in roles:
@@ -554,9 +557,56 @@ def test_fuzz_schema_name_is_always_a_safe_identifier():
         t = junk(r) if r.random() < 0.5 else text(r)
         if not isinstance(t, str) and t is not None:
             t = str(t)
-        name = schema_name(t)
+        try:
+            name = schema_name(t)
+        except ValueError:
+            assert t and not _tenant_name_oracle(t), where("schema", i, t)
+            continue
         assert _SAFE_SCHEMA.match(name), where("schema", i, t)
         assert '"' not in name and ";" not in name
+        # Decision 1: exactly the tenant name, lower-cased; no sanitising.
+        assert name == "tenant_" + (_tenant_name_oracle(t) or "default"), where("schema", i, t)
+
+
+def _tenant_name_oracle(value) -> str:
+    """Written independently of tenant_access.valid_tenant_name: an ASCII string
+    whose lower-case form is one or more of [a-z0-9_], lower-cased; else ""."""
+    if not isinstance(value, str) or not value or not value.isascii():
+        return ""
+    low = value.lower()
+    return low if all(c in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in low) else ""
+
+
+_TENANT_ALPHABET = "abcXYZ019_-.,= +\\\x00\n\t\u00e9\u212a\u0130\u0430K*:/"
+
+
+def test_fuzz_valid_tenant_name_matches_the_oracle():
+    from bcf_service.tenant_access import valid_tenant_name
+    r = rng("tenant-name")
+    for i in range(ITERATIONS):
+        kind = r.randrange(3)
+        if kind == 0:
+            v = "".join(r.choice(_TENANT_ALPHABET) for _ in range(r.randint(0, 14)))
+        elif kind == 1:
+            v = junk(r)
+        else:
+            v = r.choice(["acme\n", "ACME", "Acme-1", "acme_1", "a" * 5000, "\u212acme", None, 7])
+        assert valid_tenant_name(v) == _tenant_name_oracle(v), where("tenant-name", i, v)
+
+
+def test_fuzz_claims_tenant_is_a_tenant_name_or_refused():
+    from bcf_service.auth import identity_from_claims
+    r = rng("claims-tenant")
+    for i in range(ITERATIONS):
+        v = r.choice([junk(r), text(r), "ACME", "a-b", "acme\n", "\u212acme"])
+        key = v if isinstance(v, str) else "x"
+        ident = identity_from_claims({"sub": "jo", "tenant": v, "roles": {key: ["users"]}})
+        msg = where("claims-tenant", i, v)
+        want = _tenant_name_oracle(v) if v else "default"
+        if not want:
+            assert ident.user == "", msg            # refused
+        else:
+            assert ident.tenant == want, msg
 
 
 _UNESC = re.compile(r"\\([0-9a-f]{2})")

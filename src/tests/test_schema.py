@@ -24,10 +24,17 @@ from bcf_service.store import schema_name, tenant_ddl
     (None, "tenant_default"),
     ("default", "tenant_default"),
     ("acme", "tenant_acme"),
-    ("a-b.c d", "tenant_a_b_c_d"),
+    ("ACME_1", "tenant_acme_1"),
 ])
 def test_schema_name(tenant, expected):
     assert schema_name(tenant) == expected
+
+
+@pytest.mark.parametrize("tenant", ["a-b.c d", "a-b", "a.b", "a b", "acme\n", "\u212acme", " acme"])
+def test_schema_name_refuses_what_is_not_a_tenant_name(tenant):
+    # Decision 1: these used to be sanitised, so a-b / a.b / a b shared tenant_a_b.
+    with pytest.raises(ValueError):
+        schema_name(tenant)
 
 
 def test_tenant_ddl_covers_the_bcf_projection_tables():

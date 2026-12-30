@@ -40,7 +40,7 @@ from typing import List, Optional
 from fastapi import HTTPException, Request
 
 from . import token_revocation
-from .tenant_access import scope_claims_to_tenant, strip_reserved_roles
+from .tenant_access import scope_claims_to_tenant, strip_reserved_roles, valid_tenant_name
 
 
 @dataclass
@@ -126,7 +126,10 @@ def identity_from_claims(claims: dict, *, default_tenant: str = "default") -> Id
     confer those here (S1 / S12).
     """
     active = claims.get("tenant") or default_tenant
-    if not isinstance(active, str):
+    # A tenant that is not a tenant name ([a-z0-9_]+ after lower-casing) is as
+    # malformed as a non-string one, and refused the same way.
+    tenant = valid_tenant_name(active)
+    if not tenant:
         return Identity(user="", tenant=default_tenant, roles=[])   # malformed: refused
     raw = claims.get("roles")
 
@@ -143,7 +146,7 @@ def identity_from_claims(claims: dict, *, default_tenant: str = "default") -> Id
             claims = {**claims, "roles": {**raw, active: [r for r in held if isinstance(r, str)]}}
         got = scope_claims_to_tenant(claims, active)
         if got is None:
-            return Identity(user="", tenant=active, roles=[])
+            return Identity(user="", tenant=tenant, roles=[])
         user, roles = got
     else:
         user = claims.get("sub") or claims.get("user") or ""
@@ -154,7 +157,7 @@ def identity_from_claims(claims: dict, *, default_tenant: str = "default") -> Id
         roles = strip_reserved_roles([r for r in raw if isinstance(r, str)])
 
     return Identity(user=user or claims.get("user") or "",
-                    tenant=active, roles=list(roles))
+                    tenant=tenant, roles=list(roles))
 
 
 def make_secret_verifier(secret: str, *, default_tenant: str = "default"):
@@ -210,7 +213,10 @@ def make_service_cred_verifier(ldap_manager_url: str, internal_secret: str, *,
         uid = body.get("uid")
         if not uid:
             return None
-        return Identity(user=uid, tenant=body.get("tenant") or tenant or default_tenant, roles=[])
+        named = valid_tenant_name(body.get("tenant") or tenant or default_tenant)
+        if not named:
+            return None                      # not a tenant name: refused, never passed on
+        return Identity(user=uid, tenant=named, roles=[])
     return verify
 
 
@@ -236,7 +242,13 @@ def current_identity(request: Request) -> Identity:
             except Exception:
                 key_id = secret = ""
             source_ip = request.client.host if request.client else None
-            ident = verify_basic(key_id, secret, request.headers.get("x-tenant", ""), source_ip)
+            # An explicit X-Tenant must be a tenant name; one that is not is a
+            # 400, never forwarded to the verifier verbatim.
+            explicit = request.headers.get("x-tenant", "").strip(" \t")
+            tenant = valid_tenant_name(explicit)
+            if explicit and not tenant:
+                raise HTTPException(status_code=400, detail="invalid X-Tenant")
+            ident = verify_basic(key_id, secret, tenant, source_ip)
 
     if ident is None or not ident.user:
         raise HTTPException(status_code=401, detail="authentication required")
