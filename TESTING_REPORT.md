@@ -98,7 +98,7 @@ All targets passed at the default seed and at seeds 7, 11 and 12345 with 1000 it
 | schema_name | N | the full junk corpus | always `^tenant_[A-Za-z0-9_]+$` |
 | LDAP filter escaping | N | `*()\` and NUL dense strings plus the corpus | no unescaped metacharacter, and unescaping returns the input |
 
-## Product bugs (pinned STRICT xfail in `src/tests/test_product_bugs.py`; source unchanged)
+## Product bugs (found on the hardening branch; all RESOLVED on `fix/hardening-findings`, see below)
 
 1. **BUG-1:** non-object or malformed JSON bodies on POST topics, comments or viewpoints cause a 500 (`AttributeError` or `JSONDecodeError`). **BUG-1b:** a list or dict `guid` is used as a dict key, causing a 500.
 2. **BUG-2:** BCF-XML export validates only that guids are present. A non-string guid or topic_type, string `comments`, a non-object viewpoint or components, or a lone surrogate in a text field (BUG-2b) raises in the serializer and causes a 500.
@@ -123,3 +123,61 @@ All targets passed at the default seed and at seeds 7, 11 and 12345 with 1000 it
 - **`schema_name` maps distinct tenants to one schema.** For example, `a-b`, `a.b` and `a b` all become `tenant_a_b`, and long names get truncated by PostgreSQL at 63 bytes. It is used only by the DDL scaffold today, and console tenant ids are restricted, but Phase F should reject rather than rewrite.
 - **Import has no size bound.** `import_bcfzip` reads the whole body and every member into memory (zip bomb). This matches the platform's open streaming item.
 - The live plan test is the only live coverage. Run it with a DSN once the infra is up.
+
+## Resolved (fix/hardening-findings)
+
+The 48 strict xfails in `src/tests/test_product_bugs.py` are now ordinary tests, none deleted. The branch adds 10 more: the 409 on a re-used comment or viewpoint guid, UUID-only client guids on all three write routes plus a UUID being kept, and `Infinity`/`-Infinity`/`true` as `exp`.
+
+| bug | fix |
+|---|---|
+| BUG-1 | `bcf_data_api.py` `_json_object`: a malformed or deeply nested body, or one that is not an object, is a 400 (`Body must be JSON` / `Body must be a JSON object`, the export endpoint's wording) on topic/comment/viewpoint POST and PUT. |
+| BUG-1b | `bcf_data_api.py` `_client_guid`: a client guid must be a UUID string, otherwise 400. |
+| BUG-2 / 2b | `bcf_xml.py` `_attr` / `_path_guid` / type checks on comments, viewpoints, components, selection, visibility and clipping planes raise `ValueError`. `bcf_xml_api.py` maps that to 400. An empty list where an object belongs is refused too: `{"components": []}` was silently 200 before. The export endpoint also checks that `viewpoints` is a list. |
+| BUG-3 | `bcf_xml.py` `_legal`: XML-illegal text, which includes lone surrogates, is refused at export (400). `_num`: coordinates, FieldOfView and ViewToWorldScale must be numbers. Non-finite values are written as `NaN`/`INF`/`-INF` (xs:double), not `nan`/`inf`. |
+| BUG-4 | `bcf_xml.py` `_path_guid`: topic and viewpoint guids must be one plain path segment (`[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}`, no `..`) before they name an archive member. Otherwise 400. |
+| BUG-5 | `bcf_data_api.py` `_comment_of_topic_or_404`: comment PUT/DELETE answer 404 unless the comment belongs to the URL's topic. |
+| BUG-6 | `stores.py` `GuidInUse`: create_topic, add_comment and add_viewpoint refuse a guid already stored. The API answers 409. |
+| BUG-7 | `auth.py` `verify_hs256`: a token that is not ASCII is refused (401), never encoded. |
+| BUG-8a/b | `auth.py` `verify_hs256`: a payload that is not an object is refused. An `exp` that is present must be a finite, non-bool number. String, list, bool, NaN and ±inf are now refused, where before they were ignored, so the token never expired. |
+| BUG-8c | `auth.py` `identity_from_claims`: int or other `roles` confer nothing, and a string role in the tenant map is one role. A non-string `tenant` claim gives the refused (empty) identity. `tenant_access.py` was left untouched because it is the verbatim shared copy. |
+| BUG-9 | `bcf_data_api.py` `_json_object`: a body that cannot be re-serialised as strict JSON (lone surrogate, NaN/Infinity) is a 400 before anything is stored. |
+
+The not-pinned loss "NaN/inf written as `nan`/`inf`" is also fixed (BUG-3 row). These remain documented round-trip losses: CR comes back as LF, and `""` comes back as absent.
+
+Fuzz properties were updated to the fixed behaviour:
+- markup and export→import: XML-illegal text is refused at serialise/export.
+- data API: a non-UUID guid gives 400, and a re-used UUID gives 409 and never moves the topic.
+- signed exp: non-finite values are refused.
+
+### After the fixes
+
+| | passed | failed | skipped | xfailed |
+|---|---|---|---|---|
+| `fix/hardening-findings` | 247 | 0 | 1 | 0 |
+
+- Fuzz at `FUZZ_ITERATIONS=1000`, seeds 7, 11 and 12345: all 16 pass. The default seed passes in the full run.
+- Mutation: 32/32 killed with the curated selectors, including the new M21–M32, one per fix. With `--full` (the whole suite per mutant): 32/32 killed.
+
+### Integration (dev infra up, 2026-12-30)
+
+- `test_plan_features.py::test_live_reads_the_registry` was run with `BCF_TEST_CORE_PG_DSN` built from this repo's `.env` (dev Postgres :5434, database `fileengine`). It **passed**, so the whole suite is now 248 passed, 0 skipped.
+  - The test creates and deletes only its own `zztest-bcfplan-%` tenant rows. A count afterwards confirmed 0 left behind.
+- This repo has no other live suite. The conftest stubs the Redis revocation-epoch lookup, so Redis, LDAP and MinIO were not used.
+
+### Deploy notes
+
+No env keys changed. Client-visible changes:
+- Data API POSTs with a client `guid` that is not a UUID now get 400. A guid already in use gets 409 instead of silently replacing the record.
+- Exports that used to produce an archive the import refused, or that used to 500, now answer 400 with a detail. This covers XML-illegal text, non-numeric coordinates, wrongly typed fields, and guids that are not plain path segments.
+- Signed tokens with a non-numeric or non-finite `exp` are refused. The platform's bridge mints integer `exp`, so no valid session should be affected.
+
+### Decisions needed
+
+None.
+
+### Still open
+
+The items in "Remaining gaps and recommendations" above are unchanged:
+- the in-memory, tenant-blind store (Phase F);
+- the `schema_name` collisions;
+- import has no size bound.
