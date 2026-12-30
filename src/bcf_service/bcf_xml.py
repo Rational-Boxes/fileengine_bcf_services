@@ -51,6 +51,8 @@ parser; hardening against hostile XML (defusedxml) is a Phase F follow-on.
 from __future__ import annotations
 
 import io
+import math
+import re
 import zipfile
 from typing import List, Optional
 from xml.etree import ElementTree as ET
@@ -62,11 +64,57 @@ BCF_VERSION = "2.1"
 # Small XML helpers
 # --------------------------------------------------------------------------- #
 
+# Characters XML 1.0 cannot carry (C0 controls other than TAB/LF/CR, lone
+# surrogates, U+FFFE/U+FFFF). ElementTree writes them unchecked, and every
+# parser — our own import included — then refuses the WHOLE archive.
+_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+# A guid the archive is laid out by: it becomes a folder or file name, so it
+# must be one plain path segment (no separator, no "..", nothing hidden).
+_SAFE_SEGMENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
+
+
+def _legal(value: str, what: str) -> str:
+    if _XML_ILLEGAL.search(value):
+        raise ValueError(f"{what} contains a character XML cannot carry")
+    return value
+
+
+def _attr(value, what: str) -> str:
+    """An attribute value: must be a string, and XML-legal."""
+    if not isinstance(value, str):
+        raise ValueError(f"{what} must be a string")
+    return _legal(value, what)
+
+
+def _path_guid(value, what: str) -> str:
+    """A guid used as an archive path segment (zip-slip guard)."""
+    if not isinstance(value, str) or not _SAFE_SEGMENT.fullmatch(value) or ".." in value:
+        raise ValueError(f"{what} is not a valid guid")
+    return value
+
+
 def _text(parent: ET.Element, tag: str, value) -> None:
     if value is None:
         return
     el = ET.SubElement(parent, tag)
-    el.text = str(value)
+    el.text = _legal(str(value), tag)
+
+
+def _num(parent: ET.Element, tag: str, value) -> None:
+    """A numeric element (xs:double). Non-numbers are refused rather than
+    written, because the import side cannot read them back; non-finite values
+    use the xs:double spellings NaN / INF / -INF (Python's float() reads them)."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{tag} must be a number")
+    if isinstance(value, float) and not math.isfinite(value):
+        text = "NaN" if math.isnan(value) else ("INF" if value > 0 else "-INF")
+    else:
+        text = str(value)
+    el = ET.SubElement(parent, tag)
+    el.text = text
 
 
 def _vec3(parent: ET.Element, tag: str, v: Optional[dict]) -> None:
@@ -74,9 +122,9 @@ def _vec3(parent: ET.Element, tag: str, v: Optional[dict]) -> None:
     if not isinstance(v, dict):
         return
     el = ET.SubElement(parent, tag)
-    _text(el, "X", v.get("x"))
-    _text(el, "Y", v.get("y"))
-    _text(el, "Z", v.get("z"))
+    _num(el, "X", v.get("x"))
+    _num(el, "Y", v.get("y"))
+    _num(el, "Z", v.get("z"))
 
 
 def _read_vec3(el: Optional[ET.Element]) -> Optional[dict]:
@@ -116,11 +164,22 @@ def _serialize(root: ET.Element) -> bytes:
 
 def viewpoint_json_to_bcfv(viewpoint: dict, guid: str) -> bytes:
     """Serialize a BCF-API viewpoint JSON to a ``.bcfv`` (VisualizationInfo) XML."""
-    root = ET.Element("VisualizationInfo", {"Guid": guid})
+    if not isinstance(viewpoint, dict):
+        raise ValueError("viewpoint must be an object")
+    root = ET.Element("VisualizationInfo", {"Guid": _attr(guid, "viewpoint guid")})
 
-    comps = viewpoint.get("components") or {}
-    selection = comps.get("selection") or []
-    visibility = comps.get("visibility") or {}
+    # Typed before the "or" default, so an empty list where an object belongs
+    # is refused like a full one.
+    comps = viewpoint.get("components")
+    comps = {} if comps is None else comps
+    if not isinstance(comps, dict):
+        raise ValueError("viewpoint components must be an object")
+    selection = comps.get("selection")
+    visibility = comps.get("visibility")
+    selection = [] if selection is None else selection
+    visibility = {} if visibility is None else visibility
+    if not isinstance(selection, list) or not isinstance(visibility, dict):
+        raise ValueError("components.selection must be a list and .visibility an object")
     if selection or visibility:
         c = ET.SubElement(root, "Components")
         if selection:
@@ -131,6 +190,8 @@ def viewpoint_json_to_bcfv(viewpoint: dict, guid: str) -> bytes:
             vis = ET.SubElement(c, "Visibility",
                                 {"DefaultVisibility": _bool(visibility.get("default_visibility", True))})
             exceptions = visibility.get("exceptions") or []
+            if not isinstance(exceptions, list):
+                raise ValueError("components.visibility.exceptions must be a list")
             if exceptions:
                 ex = ET.SubElement(vis, "Exceptions")
                 for comp in exceptions:
@@ -142,7 +203,7 @@ def viewpoint_json_to_bcfv(viewpoint: dict, guid: str) -> bytes:
         _vec3(el, "CameraViewPoint", pc.get("camera_view_point"))
         _vec3(el, "CameraDirection", pc.get("camera_direction"))
         _vec3(el, "CameraUpVector", pc.get("camera_up_vector"))
-        _text(el, "FieldOfView", pc.get("field_of_view"))
+        _num(el, "FieldOfView", pc.get("field_of_view"))
 
     oc = viewpoint.get("orthogonal_camera")
     if isinstance(oc, dict):
@@ -150,9 +211,11 @@ def viewpoint_json_to_bcfv(viewpoint: dict, guid: str) -> bytes:
         _vec3(el, "CameraViewPoint", oc.get("camera_view_point"))
         _vec3(el, "CameraDirection", oc.get("camera_direction"))
         _vec3(el, "CameraUpVector", oc.get("camera_up_vector"))
-        _text(el, "ViewToWorldScale", oc.get("view_to_world_scale"))
+        _num(el, "ViewToWorldScale", oc.get("view_to_world_scale"))
 
     planes = viewpoint.get("clipping_planes") or []
+    if not isinstance(planes, list):
+        raise ValueError("clipping_planes must be a list")
     if planes:
         cps = ET.SubElement(root, "ClippingPlanes")
         for p in planes:
@@ -173,7 +236,7 @@ def _component(parent: ET.Element, comp: dict) -> None:
     attrs = {}
     ifc = comp.get("ifc_guid")
     if ifc:
-        attrs["IfcGuid"] = str(ifc)
+        attrs["IfcGuid"] = _legal(str(ifc), "IfcGuid")
     tool_id = comp.get("authoring_tool_id") or comp.get("id")
     el = ET.SubElement(parent, "Component", attrs)
     if tool_id:
@@ -255,26 +318,39 @@ def topic_to_markup(topic: dict) -> bytes:
     """Serialize a topic (+ its flat comments and viewpoint refs) to markup.bcf."""
     root = ET.Element("Markup")
 
-    t = ET.SubElement(root, "Topic", {"Guid": topic["guid"],
-                                      "TopicType": topic.get("topic_type", "Issue"),
-                                      "TopicStatus": topic.get("topic_status", "Open")})
+    t = ET.SubElement(root, "Topic", {"Guid": _attr(topic["guid"], "topic guid"),
+                                      "TopicType": _attr(topic.get("topic_type", "Issue"),
+                                                         "topic_type"),
+                                      "TopicStatus": _attr(topic.get("topic_status", "Open"),
+                                                           "topic_status")})
     _text(t, "Title", topic.get("title", ""))
     _text(t, "Priority", topic.get("priority"))
     _text(t, "CreationDate", topic.get("creation_date"))
     _text(t, "CreationAuthor", topic.get("creation_author"))
 
     # Flat comment list (BCF has no nested replies — §16 flatten on export).
-    for c in topic.get("comments") or []:
-        ce = ET.SubElement(root, "Comment", {"Guid": c["guid"]})
+    comments = topic.get("comments") or []
+    if not isinstance(comments, list):
+        raise ValueError("comments must be a list")
+    for c in comments:
+        if not isinstance(c, dict):
+            raise ValueError("each comment must be an object")
+        ce = ET.SubElement(root, "Comment", {"Guid": _attr(c["guid"], "comment guid")})
         _text(ce, "Date", c.get("date"))
         _text(ce, "Author", c.get("author"))
         _text(ce, "Comment", c.get("comment", ""))
         if c.get("viewpoint_guid"):
-            ET.SubElement(ce, "Viewpoint", {"Guid": c["viewpoint_guid"]})
+            ET.SubElement(ce, "Viewpoint", {"Guid": _attr(c["viewpoint_guid"],
+                                                          "comment viewpoint_guid")})
 
     # Viewpoint index: each references its .bcfv + snapshot.png by conventional name.
-    for v in topic.get("viewpoints") or []:
-        vg = v["guid"]
+    viewpoints = topic.get("viewpoints") or []
+    if not isinstance(viewpoints, list):
+        raise ValueError("viewpoints must be a list")
+    for v in viewpoints:
+        if not isinstance(v, dict):
+            raise ValueError("each viewpoint must be an object")
+        vg = _path_guid(v["guid"], "viewpoint guid")
         ve = ET.SubElement(root, "Viewpoints", {"Guid": vg})
         _text(ve, "Viewpoint", f"{vg}.bcfv")
         if v.get("snapshot"):
@@ -331,10 +407,12 @@ def export_bcfzip(topics: List[dict], *, version: str = BCF_VERSION) -> bytes:
         _text(ver, "DetailedVersion", version)
         z.writestr("bcf.version", _serialize(ver))
         for topic in topics:
-            tg = topic["guid"]
+            # The guids lay the archive out: a client's "../../x" used to become
+            # the member "../../x/markup.bcf" (zip-slip in any naive extractor).
+            tg = _path_guid(topic["guid"], "topic guid")
             z.writestr(f"{tg}/markup.bcf", topic_to_markup(topic))
             for v in topic.get("viewpoints") or []:
-                vg = v["guid"]
+                vg = _path_guid(v["guid"], "viewpoint guid")
                 z.writestr(f"{tg}/{vg}.bcfv", viewpoint_json_to_bcfv(v.get("viewpoint") or {}, vg))
                 if v.get("snapshot"):
                     z.writestr(f"{tg}/{vg}.png", v["snapshot"])

@@ -31,6 +31,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -67,6 +68,11 @@ def verify_hs256(token: str, secret: str, *, leeway: int = 0) -> Optional[dict]:
     ``secret``; otherwise None. The algorithm is pinned to HS256."""
     if not token or not secret:
         return None
+    # A JWT is base64url text. Anything else (a non-ASCII header value reaches
+    # here as latin-1 text) is not a token; encoding it below raised and turned
+    # an unauthenticated request into a 500 instead of a 401.
+    if not token.isascii():
+        return None
     parts = token.split(".")
     if len(parts) != 3:
         return None
@@ -88,9 +94,17 @@ def verify_hs256(token: str, secret: str, *, leeway: int = 0) -> Optional[dict]:
         claims = json.loads(_b64url(p_seg))
     except Exception:
         return None
-    exp = claims.get("exp")
-    if isinstance(exp, (int, float)) and time.time() > exp + leeway:
+    if not isinstance(claims, dict):
         return None
+    # An exp that is present must be a finite number. A string, list, bool or
+    # NaN used to be ignored, so the token never expired; +inf meant the same.
+    if "exp" in claims:
+        exp = claims["exp"]
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) \
+                or not math.isfinite(exp):
+            return None
+        if time.time() > exp + leeway:
+            return None
     return claims
 
 
@@ -112,16 +126,32 @@ def identity_from_claims(claims: dict, *, default_tenant: str = "default") -> Id
     confer those here (S1 / S12).
     """
     active = claims.get("tenant") or default_tenant
+    if not isinstance(active, str):
+        return Identity(user="", tenant=default_tenant, roles=[])   # malformed: refused
     raw = claims.get("roles")
 
     if isinstance(raw, dict):
+        # A role list in the map that is a bare string is ONE role (list() over
+        # it split it into characters); any other non-list shape confers none.
+        # Normalised here so tenant_access stays the verbatim shared copy.
+        held = raw.get(active)
+        if isinstance(held, str):
+            held = [held]
+        elif not isinstance(held, (list, tuple)):
+            held = []
+        if active in raw:
+            claims = {**claims, "roles": {**raw, active: [r for r in held if isinstance(r, str)]}}
         got = scope_claims_to_tenant(claims, active)
         if got is None:
             return Identity(user="", tenant=active, roles=[])
         user, roles = got
     else:
         user = claims.get("sub") or claims.get("user") or ""
-        roles = strip_reserved_roles([raw] if isinstance(raw, str) else list(raw or []))
+        if isinstance(raw, str):
+            raw = [raw]
+        elif not isinstance(raw, (list, tuple)):
+            raw = []                        # an int/None/other shape confers nothing
+        roles = strip_reserved_roles([r for r in raw if isinstance(r, str)])
 
     return Identity(user=user or claims.get("user") or "",
                     tenant=active, roles=list(roles))

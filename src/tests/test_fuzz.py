@@ -18,6 +18,7 @@ import math
 import re
 import string
 import time
+import uuid
 import zipfile
 
 import pytest
@@ -151,9 +152,8 @@ def test_fuzz_bcfv_parser_answers_parse_or_value_error_only():
 
 def test_fuzz_markup_round_trip_or_known_refusal():
     """XML-legal text round-trips exactly (modulo CR normalisation); text the
-    XML format cannot carry is BUG-3 (pinned) and must fail at PARSE, never
-    come back silently different."""
-    from xml.etree.ElementTree import ParseError
+    XML format cannot carry is refused at SERIALISE (BUG-3, fixed), never
+    written into a markup the import cannot read, nor come back different."""
     r = rng("markup")
     for i in range(ITERATIONS):
         topic = {"guid": text(r, legal_only=True) or "g", "title": text(r),
@@ -164,12 +164,11 @@ def test_fuzz_markup_round_trip_or_known_refusal():
         msg = where("markup", i, topic)
         strings = [topic["title"], topic["priority"], topic["creation_author"]] + \
             [c[k] for c in topic["comments"] for k in ("comment", "author")]
-        xml = topic_to_markup(topic)
         if not all(xml_legal(s) for s in strings):
-            with pytest.raises(ParseError):
-                markup_to_topic(xml)
+            with pytest.raises(ValueError):
+                topic_to_markup(topic)
             continue
-        back = markup_to_topic(xml)
+        back = markup_to_topic(topic_to_markup(topic))
         assert back["guid"] == topic["guid"], msg
         for k in ("title", "priority", "creation_author"):
             assert back[k] == as_parsed(topic[k]), (msg, k)
@@ -263,7 +262,8 @@ def test_fuzz_export_structural_validation_is_a_clean_400():
 def test_fuzz_export_then_import_round_trips_text_values():
     """Random (out-of-range included) text in the fields export writes as
     element text: export is 200, and the import of that archive gives the
-    values back — or, exactly for XML-illegal text, the import refuses (BUG-3)."""
+    values back. Exactly for XML-illegal text, the export itself answers 400
+    (BUG-3, fixed: it used to write an archive its own import refused)."""
     r = rng("export-values")
     c = _client()
     for i in range(max(1, ITERATIONS // 4)):        # two HTTP calls per case
@@ -274,13 +274,13 @@ def test_fuzz_export_then_import_round_trips_text_values():
                               for j in range(r.randint(0, 3))]}
         msg = where("export-values", i, topic)
         resp = c.post("/bcf/2.1/bcf-xml/export", headers=AUTH, json={"topics": [topic]})
-        assert resp.status_code == 200, (msg, resp.status_code, resp.text[:200])
-        back = c.post("/bcf/2.1/bcf-xml/import", headers=AUTH, content=resp.content)
         strings = [topic[k] for k in ("title", "priority", "creation_author", "creation_date")] + \
             [cm[k] for cm in topic["comments"] for k in ("comment", "author")]
         if not all(xml_legal(s) for s in strings):
-            assert back.status_code == 400, msg
+            assert resp.status_code == 400, (msg, resp.status_code, resp.text[:200])
             continue
+        assert resp.status_code == 200, (msg, resp.status_code, resp.text[:200])
+        back = c.post("/bcf/2.1/bcf-xml/import", headers=AUTH, content=resp.content)
         assert back.status_code == 200, (msg, back.text[:200])
         t = back.json()["topics"][0]
         assert t["guid"] == guid, msg
@@ -293,8 +293,8 @@ def test_fuzz_export_then_import_round_trips_text_values():
 def test_fuzz_data_api_object_bodies_never_500_and_stay_in_their_project():
     """Object bodies with junk field values (wrong types, huge ints, long and
     hostile strings, deep nesting). Never a 500; whatever is created is stored
-    under the project and topic of the URL. Non-object bodies and non-string
-    guids are BUG-1 / BUG-1b, lone surrogates BUG-9 (all pinned)."""
+    under the project and topic of the URL. A client guid that is not a UUID
+    is a 400, and one already in use a 409 (BUG-1b / BUG-6, fixed)."""
     r = rng("data-api")
     store = BcfStore()
     store.upsert_project("p1")
@@ -306,14 +306,27 @@ def test_fuzz_data_api_object_bodies_never_500_and_stay_in_their_project():
                                                "comment", "viewpoint_guid",
                                                "perspective_camera", "clipping_planes"],
                                               r.randint(0, 6))}
+        bad_guid = False
         if r.random() < 0.3:
-            body["guid"] = "fz-" + str(SEED) + "-" + str(i) + r.choice(["", "-é", "-x" * 50])
+            if r.random() < 0.5:
+                body["guid"] = str(uuid.UUID(int=r.getrandbits(128), version=4))
+            else:
+                body["guid"] = "fz-" + str(SEED) + "-" + str(i) + r.choice(["", "-é", "-x" * 50])
+                bad_guid = True
         if not json_safe(body):
             continue
         msg = where("data-api", i, body)
         proj = r.choice(["p1", "p2"])
         t = c.post(f"/bcf/2.1/projects/{proj}/topics", headers=AUTH, json=body)
+        if bad_guid:
+            assert t.status_code == 400, (msg, t.status_code, t.text[:200])
+            continue
         assert t.status_code == 201, (msg, t.status_code, t.text[:200])
+        if "guid" in body:     # re-using it, in either project, never replaces the topic
+            again = c.post(f"/bcf/2.1/projects/{r.choice(['p1', 'p2'])}/topics",
+                           headers=AUTH, json=body)
+            assert again.status_code == 409, (msg, again.status_code)
+            assert store.get_topic(body["guid"])["project_id"] == proj, msg
         tg = t.json()["guid"]
         assert store.get_topic(tg)["project_id"] == proj, msg
         cm = c.post(f"/bcf/2.1/projects/{proj}/topics/{tg}/comments", headers=AUTH,
@@ -434,7 +447,7 @@ def test_fuzz_signed_claims_expiry_is_honoured():
         tok = _mint(claims)
         got = verify_hs256(tok, "fz-secret")
         msg = where("exp", i, exp)
-        if time.time() > exp:
+        if not math.isfinite(exp) or time.time() > exp:   # non-finite: BUG-8b, fixed
             assert got is None, msg
         else:
             assert got is not None and got["sub"] == "alice", msg

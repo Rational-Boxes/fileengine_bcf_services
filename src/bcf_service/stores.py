@@ -46,6 +46,11 @@ DEFAULT_EXTENSIONS = {
 }
 
 
+class GuidInUse(Exception):
+    """A client-chosen guid already names a stored record. Creating under it
+    would silently REPLACE that record — including another project's topic."""
+
+
 def _guid() -> str:
     return str(uuid.uuid4())
 
@@ -85,6 +90,8 @@ class BcfStore:
 
     def create_topic(self, project_id: str, author: str, data: dict) -> dict:
         guid = data.get("guid") or _guid()
+        if guid in self._topics:
+            raise GuidInUse(guid)
         now = _now()
         topic = {
             "guid": guid,
@@ -137,6 +144,8 @@ class BcfStore:
         if topic_guid not in self._topics:
             return None
         guid = data.get("guid") or _guid()
+        if guid in self._comments:
+            raise GuidInUse(guid)
         now = _now()
         comment = {
             "guid": guid,
@@ -177,6 +186,8 @@ class BcfStore:
         if topic_guid not in self._topics:
             return None
         guid = data.get("guid") or _guid()
+        if guid in self._viewpoints:
+            raise GuidInUse(guid)
         vp = {"guid": guid, "topic_guid": topic_guid,
               "viewpoint": data.get("viewpoint") or {k: v for k, v in data.items() if k != "guid"},
               "snapshot": snapshot}
