@@ -112,8 +112,11 @@ def test_bcfzip_roundtrip_end_to_end():
 
 
 def test_import_invalid_zip_raises():
+    # Was `pytest.raises(Exception)`, which a NameError/TypeError inside the
+    # codec would satisfy as well as the documented refusal.
+    import zipfile
     import pytest
-    with pytest.raises(Exception):
+    with pytest.raises(zipfile.BadZipFile):
         import_bcfzip(b"this is not a zip")
 
 

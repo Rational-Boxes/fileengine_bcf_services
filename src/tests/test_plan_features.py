@@ -173,15 +173,42 @@ def test_a_project_tenant_is_served():
     assert r.status_code == 200 and r.json() == [{"project_id": "proj1", "name": "Tower"}]
 
 
+def _authenticated_routes(app):
+    """Every (method, path) whose handler depends on current_identity — read off
+    the app, so a route added later is covered without editing this list. The
+    hand-written list this replaced named 5 of the door's 21 routes (no import,
+    PUT, DELETE, comments or viewpoints)."""
+    from fastapi.routing import APIRoute
+
+    from bcf_service.auth import current_identity
+
+    def deps(d):
+        for sub in d.dependencies:
+            yield sub.call
+            yield from deps(sub)
+
+    # FastAPI now wraps included routers (`_IncludedRouter`), so walk the
+    # routers the app is built from rather than app.routes.
+    from bcf_service import bcf_api, bcf_data_api, bcf_xml_api
+    routes = [r for m in (bcf_api, bcf_data_api, bcf_xml_api) for r in m.router.routes]
+    out = []
+    for r in routes:
+        if isinstance(r, APIRoute) and current_identity in set(deps(r.dependant)):
+            path = (r.path.replace("{version}", "2.1").replace("{project_id}", "proj1")
+                    .replace("{guid}", "t1").replace("{cguid}", "c1").replace("{vguid}", "v1"))
+            for m in sorted(r.methods):
+                out.append((m.lower(), path))
+    return out
+
+
 def test_a_team_tenant_is_refused_on_every_authenticated_route():
     c = _client(FeatureGate(enforce=True, reader=_reader({"acme": ()})))
-    for method, path in (("get", "/bcf/2.1/current-user"),
-                         ("get", "/bcf/2.1/projects"),
-                         ("get", "/bcf/2.1/projects/proj1/topics"),
-                         ("post", "/bcf/2.1/projects/proj1/topics"),
-                         ("post", "/bcf/2.1/bcf-xml/export")):
-        r = getattr(c, method)(path, headers=AUTH, **({"json": {"title": "x"}} if method == "post" else {}))
-        assert r.status_code == 403, (path, r.status_code, r.text)
+    routes = _authenticated_routes(c.app)
+    assert len(routes) >= 20, routes          # the enumeration itself found the door
+    for method, path in routes:
+        kw = {"json": {"title": "x"}} if method in ("post", "put") else {}
+        r = getattr(c, method)(path, headers=AUTH, **kw)
+        assert r.status_code == 403, (method, path, r.status_code, r.text)
         assert r.json()["detail"]["error"] == NOT_IN_PLAN, path
         assert r.json()["detail"]["feature"] == AEC
 
