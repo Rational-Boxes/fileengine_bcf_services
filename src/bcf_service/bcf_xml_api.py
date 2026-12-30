@@ -68,6 +68,8 @@ async def bcf_xml_export(version: str, request: Request,
             raise HTTPException(status_code=400, detail=f"topics[{i}] must be an object")
         if not t.get("guid"):
             raise HTTPException(status_code=400, detail=f"topics[{i}] is missing 'guid'")
+        if not isinstance(t.get("viewpoints") or [], list):
+            raise HTTPException(status_code=400, detail=f"topics[{i}].viewpoints must be a list")
         for j, v in enumerate(t.get("viewpoints") or []):
             if not isinstance(v, dict) or not v.get("guid"):
                 raise HTTPException(
@@ -88,6 +90,12 @@ async def bcf_xml_export(version: str, request: Request,
         archive = export_bcfzip(topics, version=version)
     except KeyError as e:
         raise HTTPException(status_code=400, detail=f"Missing required field: {e.args[0]}")
+    except ValueError as e:
+        # A value the archive cannot carry faithfully (a guid that is not a
+        # plain path segment, a wrongly typed field, XML-illegal text, a
+        # non-numeric coordinate): refused here, rather than written into an
+        # archive our own import — and every other BCF tool — would reject.
+        raise HTTPException(status_code=400, detail=str(e))
     return Response(
         content=archive,
         media_type="application/octet-stream",

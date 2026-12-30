@@ -31,6 +31,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -39,7 +40,7 @@ from typing import List, Optional
 from fastapi import HTTPException, Request
 
 from . import token_revocation
-from .tenant_access import scope_claims_to_tenant, strip_reserved_roles
+from .tenant_access import scope_claims_to_tenant, strip_reserved_roles, valid_tenant_name
 
 
 @dataclass
@@ -67,6 +68,11 @@ def verify_hs256(token: str, secret: str, *, leeway: int = 0) -> Optional[dict]:
     ``secret``; otherwise None. The algorithm is pinned to HS256."""
     if not token or not secret:
         return None
+    # A JWT is base64url text. Anything else (a non-ASCII header value reaches
+    # here as latin-1 text) is not a token; encoding it below raised and turned
+    # an unauthenticated request into a 500 instead of a 401.
+    if not token.isascii():
+        return None
     parts = token.split(".")
     if len(parts) != 3:
         return None
@@ -88,9 +94,17 @@ def verify_hs256(token: str, secret: str, *, leeway: int = 0) -> Optional[dict]:
         claims = json.loads(_b64url(p_seg))
     except Exception:
         return None
-    exp = claims.get("exp")
-    if isinstance(exp, (int, float)) and time.time() > exp + leeway:
+    if not isinstance(claims, dict):
         return None
+    # An exp that is present must be a finite number. A string, list, bool or
+    # NaN used to be ignored, so the token never expired; +inf meant the same.
+    if "exp" in claims:
+        exp = claims["exp"]
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) \
+                or not math.isfinite(exp):
+            return None
+        if time.time() > exp + leeway:
+            return None
     return claims
 
 
@@ -112,19 +126,38 @@ def identity_from_claims(claims: dict, *, default_tenant: str = "default") -> Id
     confer those here (S1 / S12).
     """
     active = claims.get("tenant") or default_tenant
+    # A tenant that is not a tenant name ([a-z0-9_]+ after lower-casing) is as
+    # malformed as a non-string one, and refused the same way.
+    tenant = valid_tenant_name(active)
+    if not tenant:
+        return Identity(user="", tenant=default_tenant, roles=[])   # malformed: refused
     raw = claims.get("roles")
 
     if isinstance(raw, dict):
+        # A role list in the map that is a bare string is ONE role (list() over
+        # it split it into characters); any other non-list shape confers none.
+        # Normalised here so tenant_access stays the verbatim shared copy.
+        held = raw.get(active)
+        if isinstance(held, str):
+            held = [held]
+        elif not isinstance(held, (list, tuple)):
+            held = []
+        if active in raw:
+            claims = {**claims, "roles": {**raw, active: [r for r in held if isinstance(r, str)]}}
         got = scope_claims_to_tenant(claims, active)
         if got is None:
-            return Identity(user="", tenant=active, roles=[])
+            return Identity(user="", tenant=tenant, roles=[])
         user, roles = got
     else:
         user = claims.get("sub") or claims.get("user") or ""
-        roles = strip_reserved_roles([raw] if isinstance(raw, str) else list(raw or []))
+        if isinstance(raw, str):
+            raw = [raw]
+        elif not isinstance(raw, (list, tuple)):
+            raw = []                        # an int/None/other shape confers nothing
+        roles = strip_reserved_roles([r for r in raw if isinstance(r, str)])
 
     return Identity(user=user or claims.get("user") or "",
-                    tenant=active, roles=list(roles))
+                    tenant=tenant, roles=list(roles))
 
 
 def make_secret_verifier(secret: str, *, default_tenant: str = "default"):
@@ -180,7 +213,10 @@ def make_service_cred_verifier(ldap_manager_url: str, internal_secret: str, *,
         uid = body.get("uid")
         if not uid:
             return None
-        return Identity(user=uid, tenant=body.get("tenant") or tenant or default_tenant, roles=[])
+        named = valid_tenant_name(body.get("tenant") or tenant or default_tenant)
+        if not named:
+            return None                      # not a tenant name: refused, never passed on
+        return Identity(user=uid, tenant=named, roles=[])
     return verify
 
 
@@ -206,7 +242,13 @@ def current_identity(request: Request) -> Identity:
             except Exception:
                 key_id = secret = ""
             source_ip = request.client.host if request.client else None
-            ident = verify_basic(key_id, secret, request.headers.get("x-tenant", ""), source_ip)
+            # An explicit X-Tenant must be a tenant name; one that is not is a
+            # 400, never forwarded to the verifier verbatim.
+            explicit = request.headers.get("x-tenant", "").strip(" \t")
+            tenant = valid_tenant_name(explicit)
+            if explicit and not tenant:
+                raise HTTPException(status_code=400, detail="invalid X-Tenant")
+            ident = verify_basic(key_id, secret, tenant, source_ip)
 
     if ident is None or not ident.user:
         raise HTTPException(status_code=401, detail="authentication required")

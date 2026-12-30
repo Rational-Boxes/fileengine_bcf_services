@@ -1,7 +1,7 @@
-"""Product bugs found on test/hardening-mutation-fuzz (2026-12-30), pinned as
-STRICT expected failures: each asserts the correct behaviour, so it fails today
-and the run turns red (XPASS strict) the day the bug is fixed — then drop the
-marker. Source is deliberately unchanged on this branch; see TESTING_REPORT.md.
+"""Product bugs found on test/hardening-mutation-fuzz (2026-12-30). They were
+pinned as STRICT expected failures and are fixed on fix/hardening-findings; each
+test now asserts the correct behaviour as an ordinary regression test (bug ids
+as in TESTING_REPORT.md, "Resolved").
 """
 import base64
 import hashlib
@@ -33,8 +33,6 @@ def _client(store=None, verify=None):
 
 # ── BUG-1: non-object / malformed JSON bodies are a 500 on the data API ──────
 
-@pytest.mark.xfail(strict=True, reason="BUG-1: data API passes the raw JSON body to the store; "
-                                       "a non-object or malformed body raises -> 500")
 @pytest.mark.parametrize("body", [b"[1]", b'"x"', b"null", b"5", b"{", b""])
 @pytest.mark.parametrize("route", ["topics", "comments", "viewpoints"])
 def test_bug1_a_non_object_body_is_a_4xx_not_a_500(body, route):
@@ -47,8 +45,6 @@ def test_bug1_a_non_object_body_is_a_4xx_not_a_500(body, route):
     assert 400 <= r.status_code < 500, r.status_code
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-1b: a non-string client guid (list/dict) is used as a "
-                                       "dict key -> TypeError -> 500")
 @pytest.mark.parametrize("guid", [["a"], {"a": 1}])
 def test_bug1b_a_non_string_guid_is_a_4xx(guid):
     r = _client().post("/bcf/2.1/projects/p1/topics", headers=AUTH, json={"guid": guid})
@@ -57,9 +53,6 @@ def test_bug1b_a_non_string_guid_is_a_4xx(guid):
 
 # ── BUG-2: export 500s on wrongly-typed fields and lone surrogates ──────────
 
-@pytest.mark.xfail(strict=True, reason="BUG-2: export validates only the guids' presence; non-string "
-                                       "attribute values, non-list comments, non-object viewpoints "
-                                       "and lone surrogates raise inside the serializer -> 500")
 @pytest.mark.parametrize("topic", [
     {"guid": 5},
     {"guid": "g", "topic_type": 5},
@@ -73,20 +66,15 @@ def test_bug2_export_answers_400_for_wrongly_typed_fields(topic):
     assert r.status_code == 400, r.status_code
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-2b: a lone surrogate in a text field -> "
-                                       "UnicodeEncodeError in _serialize -> 500")
 def test_bug2b_export_with_a_lone_surrogate_is_not_a_500():
     r = _client().post("/bcf/2.1/bcf-xml/export",
                        headers={**AUTH, "Content-Type": "application/json"},
                        content=b'{"topics":[{"guid":"g","title":"\\ud800"}]}')
-    assert r.status_code != 500
+    assert r.status_code == 400, r.status_code
 
 
 # ── BUG-3: export writes archives its own import refuses ────────────────────
 
-@pytest.mark.xfail(strict=True, reason="BUG-3: export writes XML-illegal characters and non-numeric "
-                                       "coordinates unchecked; the import side then refuses the "
-                                       "whole archive (round-trip broken)")
 @pytest.mark.parametrize("topic", [
     {"guid": "g", "title": "a\x00b"},
     {"guid": "g", "title": "bell\x07"},
@@ -104,9 +92,6 @@ def test_bug3_whatever_export_accepts_import_can_read(topic):
 
 # ── BUG-4: a client-chosen topic guid becomes a raw zip path ─────────────────
 
-@pytest.mark.xfail(strict=True, reason="BUG-4: export lays the archive out by the client's guid "
-                                       "unchecked: '../../x' yields the member '../../x/markup.bcf' "
-                                       "(zip-slip for any tool that extracts it)")
 @pytest.mark.parametrize("guid", ["../../evil", "/abs/path", "a/../../b", "..\\..\\win"])
 def test_bug4_export_never_writes_a_member_outside_the_archive_root(guid):
     r = _client().post("/bcf/2.1/bcf-xml/export", headers=AUTH, json={"topics": [{"guid": guid}]})
@@ -119,8 +104,6 @@ def test_bug4_export_never_writes_a_member_outside_the_archive_root(guid):
 
 # ── BUG-5: comment update/delete ignore the topic in the URL ────────────────
 
-@pytest.mark.xfail(strict=True, reason="BUG-5: PUT/DELETE .../topics/{guid}/comments/{cguid} never "
-                                       "checks the comment belongs to {guid} (viewpoints do)")
 @pytest.mark.parametrize("method", ["put", "delete"])
 def test_bug5_a_comment_is_only_reachable_under_its_own_topic(method):
     c = _client()
@@ -135,9 +118,6 @@ def test_bug5_a_comment_is_only_reachable_under_its_own_topic(method):
 
 # ── BUG-6: a client-supplied guid overwrites an existing record ─────────────
 
-@pytest.mark.xfail(strict=True, reason="BUG-6: create_topic/add_comment/add_viewpoint store under the "
-                                       "client's guid unconditionally; re-using another project's "
-                                       "topic guid silently moves (replaces) that topic")
 def test_bug6_creating_with_an_existing_guid_does_not_replace_another_projects_topic():
     store = BcfStore()
     store.upsert_project("p1")
@@ -149,15 +129,44 @@ def test_bug6_creating_with_an_existing_guid_does_not_replace_another_projects_t
     assert r.status_code == 200 and r.json()["title"] == "orig"
 
 
+def test_bug6_a_reused_guid_is_409_for_topics_comments_and_viewpoints():
+    c = _client()
+    tg = c.post("/bcf/2.1/projects/p1/topics", headers=AUTH, json={"title": "t"}).json()["guid"]
+    assert c.post("/bcf/2.1/projects/p1/topics", headers=AUTH,
+                  json={"guid": tg}).status_code == 409
+    base = f"/bcf/2.1/projects/p1/topics/{tg}"
+    cg = c.post(base + "/comments", headers=AUTH, json={"comment": "a"}).json()["guid"]
+    r = c.post(base + "/comments", headers=AUTH, json={"guid": cg, "comment": "b"})
+    assert r.status_code == 409
+    assert c.get(base + "/comments", headers=AUTH).json()[0]["comment"] == "a"
+    vg = c.post(base + "/viewpoints", headers=AUTH, json={}).json()["guid"]
+    assert c.post(base + "/viewpoints", headers=AUTH, json={"guid": vg}).status_code == 409
+
+
+@pytest.mark.parametrize("guid", ["../../evil", "g", "fz-1", "x" * 36, 5,
+                                  "11111111-1111-4111-8111-11111111111g"])
+@pytest.mark.parametrize("route", ["topics", "comments", "viewpoints"])
+def test_a_client_guid_that_is_not_a_uuid_is_refused_on_write(guid, route):
+    c = _client()
+    tg = c.post("/bcf/2.1/projects/p1/topics", headers=AUTH, json={"title": "t"}).json()["guid"]
+    path = {"topics": "/bcf/2.1/projects/p1/topics",
+            "comments": f"/bcf/2.1/projects/p1/topics/{tg}/comments",
+            "viewpoints": f"/bcf/2.1/projects/p1/topics/{tg}/viewpoints"}[route]
+    assert c.post(path, headers=AUTH, json={"guid": guid}).status_code == 400
+
+
+def test_a_client_uuid_guid_is_kept():
+    g = "11111111-1111-4111-8111-111111111111"
+    r = _client().post("/bcf/2.1/projects/p1/topics", headers=AUTH, json={"guid": g})
+    assert r.status_code == 201 and r.json()["guid"] == g
+
+
 # ── BUG-7: a non-ASCII bearer token is a 500 before authentication ──────────
 
 def _seg(raw):
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-7: verify_hs256 encodes the segments as ASCII without a "
-                                       "guard; any unauthenticated caller sending a non-ASCII token "
-                                       "gets a 500 instead of a 401")
 def test_bug7_a_non_ascii_token_is_a_401_not_a_500():
     from bcf_service.auth import make_secret_verifier
     c = _client(verify=make_secret_verifier("s"))
@@ -175,22 +184,16 @@ def _mint(claims_raw: bytes, secret="s"):
     return f"{h}.{p}.{sig}"
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-8a: a signed payload that is not a JSON object raises "
-                                       "AttributeError instead of returning None")
 @pytest.mark.parametrize("payload", [b"[1]", b'"x"', b"5", b"null"])
 def test_bug8a_a_non_object_payload_is_refused_not_raised(payload):
     assert verify_hs256(_mint(payload), "s") is None
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-8b: a non-numeric (or NaN) exp is ignored, so the token "
-                                       "never expires")
-@pytest.mark.parametrize("exp", ['"1"', "NaN", "[1]"])
+@pytest.mark.parametrize("exp", ['"1"', "NaN", "[1]", "Infinity", "-Infinity", "true"])
 def test_bug8b_a_token_whose_exp_is_not_a_number_is_refused(exp):
     assert verify_hs256(_mint(('{"sub":"a","exp":%s}' % exp).encode()), "s") is None
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-8c: identity_from_claims: int roles raise TypeError; a "
-                                       "string role inside the tenant map is split into characters")
 def test_bug8c_odd_role_shapes_are_read_safely():
     assert identity_from_claims({"sub": "a", "roles": {"default": "users"}}).roles == ["users"]
     assert identity_from_claims({"sub": "a", "roles": 5}).roles == []
@@ -198,9 +201,6 @@ def test_bug8c_odd_role_shapes_are_read_safely():
 
 # ── BUG-9: a lone surrogate poisons a project's topic list ───────────────────
 
-@pytest.mark.xfail(strict=True, reason="BUG-9: a JSON \\ud800 escape is stored as a lone surrogate; the "
-                                       "create answers 500 AFTER storing it, and every later list "
-                                       "of that project's topics 500s too")
 def test_bug9_a_lone_surrogate_does_not_poison_the_project():
     store = BcfStore()
     c = _client(store)

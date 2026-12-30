@@ -24,13 +24,15 @@ injected ``BcfStore`` (the in-memory dev/test impl today; the discussion-backed
 from __future__ import annotations
 
 import base64
+import json
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 
 from .auth import Identity, current_identity
 from .config import SUPPORTED_BCF_VERSIONS
-from .stores import BcfStore
+from .stores import BcfStore, GuidInUse
 
 router = APIRouter(prefix="/bcf")
 
@@ -39,6 +41,44 @@ _TOPIC_FIELDS = ("guid", "topic_type", "topic_status", "title", "priority", "lab
                  "modified_date", "modified_author")
 _COMMENT_FIELDS = ("guid", "date", "author", "comment", "topic_guid", "viewpoint_guid",
                    "modified_date", "modified_author")
+
+
+# BCF Topic/Comment/Viewpoint GUIDs are UUIDs (stores.py). A client may choose
+# one, but it becomes an archive path on export, so anything else is refused.
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+async def _json_object(request: Request) -> dict:
+    """The request body as a JSON object, or a 400.
+
+    The raw parse result used to go straight to the store: a list, string or
+    null body raised AttributeError, malformed JSON raised JSONDecodeError, and
+    a lone surrogate or NaN was STORED and then made every later response that
+    carried it unserialisable — each a 500, the last one permanent."""
+    try:
+        data = await request.json()
+    except (ValueError, RecursionError):
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
+    try:
+        json.dumps(data, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):      # UnicodeEncodeError is a ValueError
+        raise HTTPException(status_code=400,
+                            detail="Body contains a value JSON cannot carry "
+                                   "(NaN/Infinity or an unpaired surrogate)")
+    return data
+
+
+def _client_guid(data: dict, field: str = "guid"):
+    """A client-chosen guid: absent/empty means "server assigns"; otherwise it
+    must be a UUID string."""
+    g = data.get(field)
+    if g is None or g == "":
+        return None
+    if not isinstance(g, str) or not _UUID_RE.fullmatch(g):
+        raise HTTPException(status_code=400, detail=f"'{field}' must be a UUID")
+    return g
 
 
 def _check_version(version: str) -> None:
@@ -80,6 +120,16 @@ def _topic_or_404(store: BcfStore, project_id: str, guid: str) -> dict:
     return t
 
 
+def _comment_of_topic_or_404(store: BcfStore, topic_guid: str, cguid: str) -> dict:
+    """The comment, if it belongs to the topic in the URL (as viewpoints are
+    checked): otherwise a comment id from another topic could be edited or
+    deleted through this one."""
+    c = store.get_comment(cguid)
+    if not c or c["topic_guid"] != topic_guid:
+        raise HTTPException(status_code=404, detail="comment not found")
+    return c
+
+
 # --- projects --------------------------------------------------------------
 @router.get("/{version}/projects")
 def list_projects(version: str, request: Request, ident: Identity = Depends(current_identity)):
@@ -113,8 +163,12 @@ def list_topics(version: str, project_id: str, request: Request, ident: Identity
 async def create_topic(version: str, project_id: str, request: Request, ident: Identity = Depends(current_identity)):
     _check_version(version)
     _project_or_404(_store(request), project_id)
-    data = await request.json()
-    return _topic_json(_store(request).create_topic(project_id, ident.user, data))
+    data = await _json_object(request)
+    _client_guid(data)
+    try:
+        return _topic_json(_store(request).create_topic(project_id, ident.user, data))
+    except GuidInUse:
+        raise HTTPException(status_code=409, detail="a topic with this guid already exists")
 
 
 @router.get("/{version}/projects/{project_id}/topics/{guid}")
@@ -127,7 +181,7 @@ def get_topic(version: str, project_id: str, guid: str, request: Request, ident:
 async def update_topic(version: str, project_id: str, guid: str, request: Request, ident: Identity = Depends(current_identity)):
     _check_version(version)
     _topic_or_404(_store(request), project_id, guid)
-    data = await request.json()
+    data = await _json_object(request)
     return _topic_json(_store(request).update_topic(guid, ident.user, data))
 
 
@@ -151,15 +205,20 @@ def list_comments(version: str, project_id: str, guid: str, request: Request, id
 async def create_comment(version: str, project_id: str, guid: str, request: Request, ident: Identity = Depends(current_identity)):
     _check_version(version)
     _topic_or_404(_store(request), project_id, guid)
-    data = await request.json()
-    return _comment_json(_store(request).add_comment(guid, ident.user, data))
+    data = await _json_object(request)
+    _client_guid(data)
+    try:
+        return _comment_json(_store(request).add_comment(guid, ident.user, data))
+    except GuidInUse:
+        raise HTTPException(status_code=409, detail="a comment with this guid already exists")
 
 
 @router.put("/{version}/projects/{project_id}/topics/{guid}/comments/{cguid}")
 async def update_comment(version: str, project_id: str, guid: str, cguid: str, request: Request, ident: Identity = Depends(current_identity)):
     _check_version(version)
     _topic_or_404(_store(request), project_id, guid)
-    data = await request.json()
+    data = await _json_object(request)
+    _comment_of_topic_or_404(_store(request), guid, cguid)
     c = _store(request).update_comment(cguid, ident.user, data)
     if not c:
         raise HTTPException(status_code=404, detail="comment not found")
@@ -170,6 +229,7 @@ async def update_comment(version: str, project_id: str, guid: str, cguid: str, r
 def delete_comment(version: str, project_id: str, guid: str, cguid: str, request: Request, ident: Identity = Depends(current_identity)):
     _check_version(version)
     _topic_or_404(_store(request), project_id, guid)
+    _comment_of_topic_or_404(_store(request), guid, cguid)
     if not _store(request).delete_comment(cguid):
         raise HTTPException(status_code=404, detail="comment not found")
     return Response(status_code=204)
@@ -187,7 +247,9 @@ def list_viewpoints(version: str, project_id: str, guid: str, request: Request, 
 async def create_viewpoint(version: str, project_id: str, guid: str, request: Request, ident: Identity = Depends(current_identity)):
     _check_version(version)
     _topic_or_404(_store(request), project_id, guid)
-    body = await request.json()
+    body = await _json_object(request)
+    vguid = _client_guid(body)
+    body.pop("guid", None)
     snapshot = None
     snap = body.pop("snapshot", None)
     if isinstance(snap, dict) and snap.get("snapshot_data"):
@@ -195,7 +257,10 @@ async def create_viewpoint(version: str, project_id: str, guid: str, request: Re
             snapshot = base64.b64decode(snap["snapshot_data"])
         except Exception:
             snapshot = None
-    v = _store(request).add_viewpoint(guid, {"guid": body.pop("guid", None), "viewpoint": body}, snapshot)
+    try:
+        v = _store(request).add_viewpoint(guid, {"guid": vguid, "viewpoint": body}, snapshot)
+    except GuidInUse:
+        raise HTTPException(status_code=409, detail="a viewpoint with this guid already exists")
     return _viewpoint_json(v)
 
 

@@ -31,17 +31,23 @@ service's schema.py). Live connection handling + the CRUD adapter arrive in Phas
 """
 from __future__ import annotations
 
-import re
-
-_UNSAFE = re.compile(r"[^a-zA-Z0-9_]")
+from .tenant_access import valid_tenant_name
 
 
 def schema_name(tenant: str | None) -> str:
-    """Per-tenant schema name, matching the core / discussion convention."""
-    t = (tenant or "").strip()
-    if not t:
+    """Per-tenant schema name, matching the core / discussion convention.
+
+    The tenant must be a tenant name (``[a-z0-9_]+`` after lower-casing, see
+    tenant_access.valid_tenant_name); an empty one is the default tenant. Any
+    other value raises ``ValueError``. It used to be sanitised instead (every
+    other byte became ``_``), so ``a-b``, ``a.b`` and ``a b`` all shared
+    ``tenant_a_b``."""
+    if not tenant:
         return "tenant_default"
-    return "tenant_" + _UNSAFE.sub("_", t)
+    name = valid_tenant_name(tenant)
+    if not name:
+        raise ValueError(f"not a tenant name: {tenant!r}")
+    return "tenant_" + name
 
 
 # Additive, idempotent DDL for one tenant's BCF projection tables. Every table is
