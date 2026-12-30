@@ -82,6 +82,9 @@ def test_topic_comment_lifecycle():
 
     # Delete the comment, then the topic.
     assert c.delete(f"/bcf/2.1/projects/proj1/topics/{tg}/comments/{cg}", headers=AUTH).status_code == 204
+    # A 204 alone did not show the comment was gone.
+    assert c.get(f"/bcf/2.1/projects/proj1/topics/{tg}/comments", headers=AUTH).json() == []
+    assert c.delete(f"/bcf/2.1/projects/proj1/topics/{tg}/comments/{cg}", headers=AUTH).status_code == 404
     assert c.delete(f"/bcf/2.1/projects/proj1/topics/{tg}", headers=AUTH).status_code == 204
     assert c.get(f"/bcf/2.1/projects/proj1/topics/{tg}", headers=AUTH).status_code == 404
 
@@ -107,8 +110,10 @@ def test_viewpoint_with_snapshot():
     s = c.get(f"/bcf/2.1/projects/proj1/topics/{tg}/viewpoints/{vg}/snapshot", headers=AUTH)
     assert s.status_code == 200 and s.headers["content-type"] == "image/png" and s.content == b"PNG"
 
-    # Delete it.
+    # Delete it — and it is gone (a 204 alone did not show that).
     assert c.delete(f"/bcf/2.1/projects/proj1/topics/{tg}/viewpoints/{vg}", headers=AUTH).status_code == 204
+    assert c.get(f"/bcf/2.1/projects/proj1/topics/{tg}/viewpoints", headers=AUTH).json() == []
+    assert c.get(f"/bcf/2.1/projects/proj1/topics/{tg}/viewpoints/{vg}/snapshot", headers=AUTH).status_code == 404
 
 
 def test_topic_scoped_to_its_project():

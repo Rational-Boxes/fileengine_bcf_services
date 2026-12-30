@@ -155,5 +155,17 @@ def test_cross_version_and_unknown_ids_are_rejected():
     assert c.get("/bcf/9.9/projects", headers=AUTH).status_code == 404          # bad version
     assert c.get("/bcf/2.1/projects/nope/topics", headers=AUTH).status_code == 404  # unknown project
     assert c.get(f"/bcf/2.1/projects/proj1/topics/{'0' * 8}", headers=AUTH).status_code == 404  # unknown topic
-    # A viewpoint guid that isn't under this topic 404s (no cross-topic leak).
+    # An unknown viewpoint guid 404s.
     assert c.get(f"/bcf/2.1/projects/proj1/topics/{tg}/viewpoints/deadbeef", headers=AUTH).status_code == 404
+    # A viewpoint that EXISTS under another topic 404s too (no cross-topic leak).
+    # The probe above used a guid that exists nowhere, so it never reached the
+    # topic-ownership check it claimed to cover; this one does.
+    other = c.post("/bcf/2.1/projects/proj1/topics", headers=AUTH, json={"title": "U"}).json()["guid"]
+    vg = c.post(f"/bcf/2.1/projects/proj1/topics/{other}/viewpoints", headers=AUTH,
+                json={"perspective_camera": {"field_of_view": 45},
+                      "snapshot": {"snapshot_data": base64.b64encode(b"PNG").decode()}}).json()["guid"]
+    assert c.get(f"/bcf/2.1/projects/proj1/topics/{other}/viewpoints/{vg}", headers=AUTH).status_code == 200
+    for path in (f"/viewpoints/{vg}", f"/viewpoints/{vg}/snapshot"):
+        assert c.get(f"/bcf/2.1/projects/proj1/topics/{tg}{path}", headers=AUTH).status_code == 404, path
+    assert c.delete(f"/bcf/2.1/projects/proj1/topics/{tg}/viewpoints/{vg}", headers=AUTH).status_code == 404
+    assert c.get(f"/bcf/2.1/projects/proj1/topics/{other}/viewpoints/{vg}", headers=AUTH).status_code == 200
